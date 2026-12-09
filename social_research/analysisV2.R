@@ -18,6 +18,8 @@
 
 # For my POLR model, I've mixed up * and :. x1*x2 is equivalent to x1 + x2 + x1:x2.
 
+# High VIF is likely caused by underspecification. Try every permutation of control variables you can,
+
 library(MASS)
 library(tidyverse)
 # library(ggthemes)
@@ -38,6 +40,10 @@ library(effects)
 library(visdat)
 library(stargazer)
 library(Hmisc)
+library(VGAM)
+library(svyVGAM)
+
+options(scipen = 999)
 
 if (
   Sys.info()['sysname'] == "Linux" && basename(getwd()) != "social_research"
@@ -120,15 +126,9 @@ new_data_rmNA <- new_data_rmNA %>%
 
 #title = "Highest Degree Attained of Respondents (Overall)"
 ggplot(new_data_rmNA, aes(x = degree_label, fill = race)) +
-  geom_bar() +
+  geom_bar(fill = "#2b2b2b") +
   labs(x = "Degree") +
   facet_wrap(~race, scales = "free_y") +
-  stat_count(
-    geom = 'text',
-    color = 'black',
-    aes(label = after_stat(count)),
-    position = position_stack(vjust = 1.05)
-  ) +
   guides(fill = FALSE) +
   theme_apa() +
   theme(axis.text.x = element_text(angle = 45, hjust = 1))
@@ -146,18 +146,39 @@ ggsave(
 
 #title = "Highest Degree Attained (Mother)"
 ggplot(new_data_rmNA, aes(x = CV_HGC_RES_MOM_1997)) +
-  geom_bar(fill = "lightblue") +
-  labs(x = "Degree") +
+  geom_bar(fill = "#2b2b2b") +
+  labs(x = "Education Level") +
   facet_wrap(~race, scales = "free_y") +
   theme_apa()
+
+ggsave(
+  filename = "histogram2.png",
+  plot = last_plot(),
+  scale = 1,
+  device = "png",
+  dpi = "retina",
+  width = 6.5,
+  height = 5.5,
+  units = "in"
+)
 
 #title = "Highest Degree Attained (Father)"
 ggplot(new_data_rmNA, aes(x = CV_HGC_RES_DAD_1997)) +
-  geom_bar(fill = "lightpink") +
-  labs(x = "Degree") +
+  geom_bar(fill = "#2b2b2b") +
+  labs(x = "Education Level") +
   facet_wrap(~race, scales = "free_y") +
   theme_apa()
 
+ggsave(
+  filename = "histogram3.png",
+  plot = last_plot(),
+  scale = 1,
+  device = "png",
+  dpi = "retina",
+  width = 6.5,
+  height = 5.5,
+  units = "in"
+)
 
 ##########  Start of missing data analysis ##########
 # Looking at missing-ness by race/ethnicity
@@ -227,12 +248,21 @@ new_data_rmNA <- new_data_rmNA %>%
 
 imp_data <- new_data_rmNA %>%
   dplyr::select(
+    KEY_SEX_1997,
     CV_HIGHEST_DEGREE_EVER_EDT_2017,
     DV_RACE_MIXED,
     DV_RACE_HISPANIC,
     DV_RACE_BLACK,
     HGCParentEd,
+    VSTRAT_1997,
+    VPSU_1997,
     SAMPLING_WEIGHT_CC_2017
+  ) %>%
+  mutate(
+    CV_HIGHEST_DEGREE_EVER_EDT_2017 = case_when(
+      CV_HIGHEST_DEGREE_EVER_EDT_2017 == 7 ~ 6,
+      .default = as.integer(CV_HIGHEST_DEGREE_EVER_EDT_2017)
+    )
   )
 
 # Turn off/on predictor matrix imputation. Put in a random string to test polr w/out imp
@@ -242,17 +272,20 @@ if (use_predictor_matrix == TRUE) {
   # Imp w/ predictor matrix. Used in paper
   # See notes for matrix definition
   impPredictorMatrix <- rbind(
-    c(rep(0, 6)), #1
-    c(rep(0, 6)), #2
-    c(rep(0, 6)), #3
-    c(rep(0, 6)), #4
-    c(1, 1, 1, 1, 0, 1), #5 - Predictors for ParentEd
-    c(rep(0, 6)) #7
+    c(rep(0, 9)), #1
+    c(rep(0, 9)), #2
+    c(rep(0, 9)), #3
+    c(rep(0, 9)), #4
+    c(rep(0, 9)), #5
+    c(1, 1, 1, 1, 1, 1, 0, 0, 0), #6 - Predictors for ParentEd
+    c(rep(0, 9)), #7
+    c(rep(0, 9)), #8
+    c(rep(0, 9)) #9
   )
 
   impPred <- mice(
     imp_data,
-    m = 5,
+    m = 20,
     method = 'pmm',
     predictorMatrix = impPredictorMatrix,
     seed = 1234
@@ -260,7 +293,7 @@ if (use_predictor_matrix == TRUE) {
   imp <- complete(impPred, action = "long", include = TRUE)
 } else {
   # Imp w/o predictor matrix.
-  imp <- mice(imp_data, m = 5, method = 'pmm', seed = 1234)
+  imp <- mice(imp_data, m = 20, method = 'pmm', seed = 1234)
   imp <- complete(imp, action = "long", include = TRUE)
 }
 
@@ -272,6 +305,18 @@ imp_data$CV_HIGHEST_DEGREE_EVER_EDT_2017 <- factor(
   labels = c("None", "GED", "HS", "AA", "BA", "MA", "PhD"),
   ordered = TRUE
 )
+
+imp_dataNoMixed <- imp_data %>%
+  dplyr::filter(
+    DV_RACE_MIXED == 0,
+    !is.na(HGCParentEd),
+    is.finite(HGCParentEd)
+  ) %>%
+  select(-DV_RACE_MIXED) %>%
+  mutate(
+    SAMPLING_WEIGHT_CC_2017 = SAMPLING_WEIGHT_CC_2017 /
+      mean(SAMPLING_WEIGHT_CC_2017, na.rm = TRUE)
+  )
 
 # Provides starting point to allow convergence of model 2.
 m1 <- polr(
@@ -295,17 +340,45 @@ m2 <- polr(
     HGCParentEd * DV_RACE_MIXED,
   imp_data,
   weights = SAMPLING_WEIGHT_CC_2017,
-  Hess = TRUE,
-  maxit = 10000
+  start = startdf,
+  Hess = TRUE
 )
 startdf2 <- c(m2$coefficients, m2$zeta)
 
 m2.1 <- tidy(m2, conf.int = TRUE, conf.level = 0.95)
 
 expOR <- c(exp(m2.1$estimate[1:7]), rep(0, 6))
-m2.1sum <- m2.1
+m2.1sum <- cbind(m2.1, expOR)
 
 m2.1sum %>% print()
+
+m3_unw <- polr(
+  CV_HIGHEST_DEGREE_EVER_EDT_2017 ~
+    HGCParentEd * DV_RACE_BLACK + HGCParentEd * DV_RACE_HISPANIC,
+  data = imp_dataNoMixed,
+  Hess = TRUE,
+  method = "logistic",
+  na.action = na.omit
+)
+
+m3_start <- c(m3_unw$coefficients, m3_unw$zeta)
+
+m3 <- polr(
+  CV_HIGHEST_DEGREE_EVER_EDT_2017 ~
+    HGCParentEd *
+    DV_RACE_BLACK +
+    HGCParentEd * DV_RACE_HISPANIC,
+  imp_dataNoMixed,
+  start = m3_start,
+  weights = SAMPLING_WEIGHT_CC_2017,
+  Hess = TRUE
+)
+m3.1 <- tidy(m3, conf.int = TRUE, conf.level = 0.95)
+
+expOR <- c(exp(m3.1$estimate[1:5]), rep(0, 6))
+m3.1sum <- cbind(m3.1, expOR)
+
+m3.1sum %>% print()
 
 termFilter <- c(
   "HGCParentEd",
@@ -324,7 +397,7 @@ m1.1sub <- m1.1 %>%
 
 plot1 <- ggplot(m1.1sub, aes(x = estimate, y = reorder(term, estimate))) +
   geom_point() +
-  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.2) +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), width = 0.2) +
   geom_vline(xintercept = 0, linetype = "dashed") +
   labs(
     x = "Log Odds Estimate",
@@ -342,7 +415,7 @@ m2.1sub <- m2.1 %>%
 
 plot2 <- ggplot(m2.1sub, aes(x = estimate, y = reorder(term, estimate))) +
   geom_point() +
-  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.2) +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), width = 0.2) +
   geom_vline(xintercept = 0, linetype = "dashed") +
   labs(
     x = "Log Odds Estimate",
@@ -381,7 +454,7 @@ long_imp <- long_imp %>%
   ungroup()
 
 # Facilitates faceting
-long_flaged <- long_imp %>%
+long_flagged <- long_imp %>%
   dplyr::select(
     .imp,
     HGCParentEd,
@@ -389,17 +462,33 @@ long_flaged <- long_imp %>%
   )
 
 p <- ggplot(
-  long_flaged,
-  aes(x = HGCParentEd, fill = parentMissing, color = parentMissing)
+  long_flagged,
+  aes(
+    x = HGCParentEd,
+    fill = parentMissing,
+    color = parentMissing,
+    linetype = parentMissing
+  )
 ) +
-  geom_density(alpha = 0.3) +
-  scale_fill_manual(values = c("TRUE" = "blue", "FALSE" = "red")) +
-  scale_color_manual(values = c("TRUE" = "blue", "FALSE" = "red")) +
+  geom_density(alpha = 0.3, size = 0.8) +
+  scale_fill_manual(
+    labels = c("Casewise Deletion", "Imputed"),
+    values = c("TRUE" = "#1e1e1e", "FALSE" = "lightgray")
+  ) +
+  scale_color_manual(
+    labels = c("Casewise Deletion", "Imputed"),
+    values = c("TRUE" = "#2c2c2c", "FALSE" = "black")
+  ) +
+  scale_linetype_manual(
+    labels = c("Casewise Deletion", "Imputed"),
+    values = c("TRUE" = "twodash", "FALSE" = "solid")
+  ) +
   labs(
     x = "Highest Grade Completed",
     y = "Density",
     fill = "Data Type",
-    color = "Data Type"
+    color = "Data Type",
+    linetype = "Data Type"
   ) +
   theme_apa()
 
@@ -415,6 +504,109 @@ ggsave(
   height = 3,
   units = "in"
 )
+
+########## Attempt Generalized OLR ##########
+golrMod <- with(
+  imp,
+  vglm(
+    CV_HIGHEST_DEGREE_EVER_EDT_2017 ~
+      HGCParentEd *
+      DV_RACE_BLACK +
+      HGCParentEd * DV_RACE_HISPANIC +
+      HGCParentEd * DV_RACE_MIXED,
+    family = cumulative(
+      link = "logitlink",
+      parallel = FALSE ~ DV_RACE_MIXED + DV_RACE_BLACK
+    ),
+    weights = SAMPLING_WEIGHT_CC_2017
+  )
+)
+
+rrVGAM <- function(model, returnFull = FALSE) {
+  # Applies Rubin's Rules to items of mira and vglm class. Used for VGAM with imputations.
+
+  if (
+    !inherits(model, "mira") ||
+      !inherits(model$analyses[[1]], c("vglm", "svy_vglm"))
+  ) {
+    stop("Model is either not a mira or vglm object, or both")
+  }
+
+  coef_tbl <- purrr::map_dfr(
+    model$analyses,
+    \(fit) {
+      tibble::tibble(
+        term = names(coef(fit)),
+        q = unname(coef(fit)),
+        u = diag(vcov(fit))
+      )
+    },
+    .id = "imp"
+  )
+
+  pooled <- coef_tbl %>%
+    dplyr::summarise(
+      m = dplyr::n(),
+      qbar = mean(q),
+      ubar = mean(u),
+      b = var(q),
+      t = ubar + (1 + 1 / m) * b,
+      r = ((1 + 1 / m) * b) / ubar,
+      df = (m - 1) * (1 + 1 / r)^2,
+      std.error = sqrt(t),
+      statistic = qbar / std.error,
+      p.value = 2 * stats::pt(abs(statistic), df = df, lower.tail = FALSE),
+      conf.low = qbar - stats::qt(0.975, df = df) * std.error,
+      conf.high = qbar + stats::qt(0.975, df = df) * std.error,
+      .by = term
+    ) %>%
+    dplyr::mutate(
+      odds_ratio = exp(qbar),
+      conf.low.or = exp(conf.low),
+      conf.high.or = exp(conf.high)
+    )
+
+  if (returnFull) {
+    return(pooled)
+  }
+
+  pooledReadable <- pooled %>%
+    select(-m, -qbar, -ubar, -b, -t, -std.error) %>%
+    filter(!grepl(pattern = "^\\(Intercept\\):", term))
+  return(pooledReadable)
+}
+
+pooled <- rrVGAM(golrMod)
+
+# pooled %>% write.csv(file = "pooledPartialPOLR.csv")
+
+pooled
+
+########## svyVGAM ##########
+
+svygolr <- with(imp, {
+  des <- svydesign(
+    ids = ~VSTRAT_1997,
+    strata = ~VPSU_1997,
+    weights = ~SAMPLING_WEIGHT_CC_2017,
+    nest = TRUE
+  )
+
+  svy_vglm(
+    CV_HIGHEST_DEGREE_EVER_EDT_2017 ~
+      HGCParentEd *
+      DV_RACE_BLACK +
+      HGCParentEd * DV_RACE_HISPANIC +
+      HGCParentEd * DV_RACE_MIXED,
+    design = des,
+    family = cumulative(
+      link = "logitlink",
+      parallel = FALSE ~ DV_RACE_MIXED + DV_RACE_BLACK + DV_RACE_HISPANIC
+    )
+  )
+})
+
+svygolr %>% rrVGAM()
 
 ########## POLR ##########
 
@@ -433,16 +625,25 @@ pom_imp <- with(
   )
 )
 
+
 # !!!!!Remember data is logarithmic!!!!!
 pom_pooled <- pool(pom_imp)
 summary(pom_pooled)
 
 oddRatio <- list()
 oddRatio$Term <- pom_pooled$pooled$term
+oddRatio$Estimate <- pom_pooled$pooled$estimate
 oddRatio$OR <- exp(pom_pooled$pooled$estimate)
+oddRatio$TValue <- pom_pooled$pooled$t
 oddRatio$Sig <- summary(pom_pooled)$p.value
+
 print("OR dataframe")
 as.data.frame(oddRatio)
+
+oddRatioPooledSum <- as.data.frame(summary(pom_pooled))
+oddRatioPooledSum <- oddRatioPooledSum[, -6]
+oddRatioPooledSum <- oddRatioPooledSum[-c(8:13), ]
+
 
 # Converting pooled results to tidy format
 pooled_summary <- summary(pom_pooled)
@@ -479,7 +680,7 @@ tidy_pooled_sub <- tidy_pooled %>%
 # title = "Pooled Coefficient Estimates from Imputed polr Model"
 ggplot(tidy_pooled_sub, aes(x = estimate, y = reorder(term, estimate))) +
   geom_point() +
-  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.2) +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), width = 0.2) +
   geom_vline(xintercept = 0, linetype = "dashed") +
   labs(
     x = "Log Odds Estimate",
@@ -507,7 +708,7 @@ tidy_pooled_sub <- tidy_pooled %>%
 # title = "Pooled Coefficient Estimates from Imputed polr Model"
 ggplot(tidy_pooled_sub, aes(x = estimate, y = reorder(term, estimate))) +
   geom_point() +
-  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.2) +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), width = 0.2) +
   geom_vline(xintercept = 0, linetype = "dashed") +
   labs(x = "Log Odds Estimate", y = "Threshold Estimate") +
   theme_apa()
@@ -525,12 +726,12 @@ ggsave(
 
 # define threshold cutoffs
 thresholds <- c(
-  "None|GED" = 1.29835,
-  "GED|HS" = 2.50778,
-  "HS|AA" = 4.54876,
-  "AA|BA" = 5.02543,
-  "BA|MA" = 6.66202,
-  "MA|PhD" = 9.28300
+  "None|GED" = 1.356,
+  "GED|HS" = 2.617,
+  "HS|AA" = 4.635,
+  "AA|BA" = 5.098,
+  "BA|MA" = 6.657,
+  "MA|PhD" = 8.361
 )
 
 # Create a sequence of linear predictor values (e.g., effects of covariates)
@@ -576,7 +777,7 @@ ggsave(
   units = "in"
 )
 
-off <- TRUE
+off <- FALSE
 
 if (off == FALSE) {
   #### Some POLR Diagnostics for parallel slopes assumption ####
@@ -597,23 +798,20 @@ if (off == FALSE) {
   completed_imp <- complete(imp, 1)
 
   # Use aggregate + custom function to get the same style of cutpoint logits
-  diag_tbl <- completed_imp |>
-    dplyr::mutate(y_num = as.numeric(CV_HIGHEST_DEGREE_EVER_EDT_2017)) |>
+  diag_tbl <- completed_imp %>%
+    dplyr::mutate(y_num = as.numeric(CV_HIGHEST_DEGREE_EVER_EDT_2017)) %>%
     dplyr::summarise(
       N = dplyr::n(),
       across(y_num, ~ list(sf(.x))),
       .by = c(HGCParentEd, DV_RACE_BLACK, DV_RACE_HISPANIC, DV_RACE_MIXED)
-    ) |>
+    ) %>%
     tidyr::unnest_wider(y_num)
 
   diag_tbl
 }
-stop("uhuh")
+
+
 ########## Survey ##########
-
-# Selects an imp
-completed_data <- complete(imp, action = 1L)
-
 
 # Fixed after turning in, see svyglm.txt for code used in paper
 # Weighted OLR
@@ -623,25 +821,128 @@ imp_data$degree_num <- factor(
   ordered = TRUE
 )
 
-# Define survey design with weights
-svy_design <- svydesign(
-  ids = ~1,
-  weights = ~SAMPLING_WEIGHT_CC_2017,
-  data = imp_data
+svy_model <- with(imp, {
+  svy_design <- svydesign(
+    ids = ~VSTRAT_1997,
+    strata = ~VPSU_1997,
+    weights = ~SAMPLING_WEIGHT_CC_2017,
+    nest = TRUE
+  )
+
+  # Run weighted ordinal logistic regression using svyolr
+  svyolr(
+    CV_HIGHEST_DEGREE_EVER_EDT_2017 ~
+      HGCParentEd *
+      DV_RACE_BLACK +
+      HGCParentEd * DV_RACE_HISPANIC +
+      HGCParentEd * DV_RACE_MIXED,
+    design = svy_design
+  )
+})
+
+svypooled <- pool(svy_model)
+
+paperModel <- summary(
+  svypooled,
+  conf.int = TRUE,
+  conf.level = 0.95
 )
 
-# Run weighted ordinal logistic regression using svyolr
-svy_model <- svyolr(
-  CV_HIGHEST_DEGREE_EVER_EDT_2017 ~
-    HGCParentEd *
-    DV_RACE_BLACK +
-    HGCParentEd * DV_RACE_HISPANIC +
-    HGCParentEd * DV_RACE_MIXED,
-  design = svy_design
+paperModelPlot <- paperModel %>%
+  mutate(
+    term = dplyr::recode(
+      term,
+      "DV_RACE_BLACK" = "Black",
+      "DV_RACE_HISPANIC" = "Hispanic",
+      "DV_RACE_MIXED" = "Mixed",
+      "HGCParentEd:DV_RACE_BLACK" = "HGCParentEd:Black",
+      "HGCParentEd:DV_RACE_MIXED" = "HGCParentEd:Mixed",
+      "HGCParentEd:DV_RACE_HISPANIC" = "HGCParentEd:Hispanic"
+    )
+  )
+
+termFilter <- c(
+  "HGCParentEd",
+  "Black",
+  "Hispanic",
+  "Mixed",
+  "HGCParentEd:Black",
+  "HGCParentEd:Hispanic",
+  "HGCParentEd:Mixed"
 )
 
-(ci <- confint(svy_model))
+paperModelPlotSub <- paperModelPlot %>%
+  filter(
+    term %in% termFilter
+  )
 
-print("==================")
-summary(svy_model)
-print("==================")
+ggplot(paperModelPlotSub, aes(x = estimate, y = reorder(term, estimate))) +
+  geom_point() +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), width = 0.2) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  labs(
+    x = "Log Odds Estimate",
+    y = "Predictor Estimate",
+  ) +
+  theme_apa()
+
+ggsave(
+  filename = "paperLogOdds.png",
+  plot = last_plot(),
+  scale = 1,
+  device = "png",
+  dpi = "retina",
+  width = 6.5,
+  height = 5.5,
+  units = "in"
+)
+
+paperModelPlotSub <- paperModelPlot %>%
+  filter(
+    !term %in% termFilter
+  )
+
+ggplot(paperModelPlotSub, aes(x = estimate, y = reorder(term, estimate))) +
+  geom_point() +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), width = 0.2) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  labs(
+    x = "Cutpoints",
+    y = "Education Pairs",
+  ) +
+  theme_apa()
+
+ggsave(
+  filename = "paperCutpoints.png",
+  plot = last_plot(),
+  scale = 1,
+  device = "png",
+  dpi = "retina",
+  width = 6.5,
+  height = 5.5,
+  units = "in"
+)
+
+print("Important!!!! ==================")
+paperModel <- paperModel %>% as.data.frame()
+paperModel <- paperModel %>%
+  mutate(OR = exp(estimate)) %>%
+  select(term, estimate, OR, std.error, statistic, conf.low, conf.high)
+paperModel %>% stargazer(summary = FALSE)
+print("Important !!!! ==================")
+
+stop("Done!")
+
+# don't use this stuff \/ \/ \/
+
+svy_model_sum <- summary(svy_model)$coefficient %>% as.data.frame()
+svy_model_sum <- cbind(svy_model_sum, ci)
+svy_model_sum <- svy_model_sum[-c(8:13), ]
+svy_model_sum <- svy_model_sum %>%
+  mutate(
+    OR = exp(Value)
+  ) %>%
+  select(Value, OR, everything())
+svy_model_sum %>% stargazer(summary = FALSE)
+
+# don't use this stuff /\ /\ /\
